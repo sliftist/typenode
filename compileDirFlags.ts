@@ -6,11 +6,10 @@
  *          module has allowclient = true set on it.
  */
 
-import * as path from "path";
-import * as fs from "fs";
 
 // NOTE: Not using import, as the types complain about what we are doing too much.
 const Module = require("module");
+const { getDirNames } = require("./dirListingCache") as { getDirNames: (dir: string) => string[] | undefined };
 
 // We need at least 1 export, to force this to be treated like a module
 export const forceModule = true;
@@ -21,10 +20,7 @@ function getFlagsForDir(dir: string) {
     if (!flags) {
         flags = Object.create(null);
         flagsPerDir[dir] = flags;
-        let filesInDir: string[] | undefined;
-        try {
-            filesInDir = fs.readdirSync(dir);
-        } catch { }
+        let filesInDir = getDirNames(dir);
         if (filesInDir) {
             for (let flag of filesInDir.filter(x => x.endsWith(".flag"))) {
                 flags[flag.slice(0, -".flag".length)] = true;

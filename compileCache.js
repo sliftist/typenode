@@ -10,8 +10,10 @@ const fs = require("fs");
 const path = require("path");
 
 const crypto = require("crypto");
+const vm = require("vm");
 
-const { atomicWrite, atomicRead } = require("./atomicIO");
+const { atomicWrite } = require("./atomicIO");
+const { pathExists, noteFileCreated, noteDirectoryCreated } = require("./dirListingCache");
 const { isTransformedPackage } = require("./compileFixESM");
 
 function sha256(contents) {
@@ -31,7 +33,7 @@ function nextTime() {
 }
 
 function ensureFolder(folderPath) {
-    if (!fs.existsSync(folderPath)) {
+    if (!pathExists(folderPath)) {
         ensureFolder(path.dirname(folderPath));
         try {
             fs.mkdirSync(folderPath);
@@ -41,6 +43,7 @@ function ensureFolder(folderPath) {
                 throw e;
             }
         }
+        noteDirectoryCreated(folderPath);
     }
 }
 
@@ -173,9 +176,11 @@ function updateContentsWithContents(module, contents) {
             inputHash = sha256(JSON.stringify({ contents, compileTransformHash }));
             cachePath = getCacheFileLocation(curPath);
 
-            try {
-                cachedContents = atomicRead(cachePath).toString("utf8");
-            } catch { }
+            if (pathExists(cachePath)) {
+                try {
+                    cachedContents = fs.readFileSync(cachePath, "utf8");
+                } catch { }
+            }
 
             // If the .ts file contains the hash to begin with, the hash would change,
             //  so this actually shouldn't be able to be wrong without a hash collision.
@@ -183,6 +188,8 @@ function updateContentsWithContents(module, contents) {
                 cachedContents = undefined;
             }
         }
+
+        module.compileCacheInfo = { fromCache: cachedContents !== undefined, cachePath, inputHash };
 
         if (cachedContents !== undefined) {
             contents = cachedContents;
@@ -195,6 +202,7 @@ function updateContentsWithContents(module, contents) {
             if (cachePath) {
                 contents += `\n /* _JS_SOURCE_HASH = "${inputHash}"; */`;
                 atomicWrite(cachePath, contents);
+                noteFileCreated(cachePath);
             }
         }
     }
@@ -205,6 +213,34 @@ function updateContentsWithContents(module, contents) {
 }
 
 const g = new Function("return this");
+
+function dumpSyntaxErrorContents(module, error) {
+    if (error.typenodeSyntaxDumpPath) return;
+    let contents = module.moduleContents;
+    try {
+        new vm.Script("(function () {" + contents + "\n})");
+        return;
+    } catch { }
+    try {
+        let info = module.compileCacheInfo || {};
+        let dumpPath = module.filename + "." + process.pid + "." + Date.now() + ".syntaxerror";
+        fs.writeFileSync(dumpPath, contents);
+        error.typenodeSyntaxDumpPath = dumpPath;
+        let cacheNow = "no cache path";
+        if (info.cachePath) {
+            try {
+                let stat = fs.statSync(info.cachePath);
+                let onDisk = fs.readFileSync(info.cachePath, "utf8");
+                cacheNow = `size ${stat.size}, mtime ${stat.mtime.toISOString()}, identical to failing contents ${onDisk === contents}, contains expected hash ${onDisk.includes(info.inputHash)}`;
+            } catch (e) {
+                cacheNow = `unreadable (${e.stack})`;
+            }
+        }
+        console.error(`[pid ${process.pid}] typenode: compiled output of ${module.filename} has a syntax error. Contents from cache ${info.fromCache}, expected hash ${info.inputHash}, source sha256 ${module.sourceSHA256}, length ${contents.length}, lines ${contents.split("\n").length}, time ${new Date().toISOString()}. Failing contents saved to ${dumpPath}. Cache file ${info.cachePath} now: ${cacheNow}`);
+    } catch (e) {
+        console.error(`[pid ${process.pid}] typenode: failed to save syntax error contents for ${module.filename}`, e.stack);
+    }
+}
 
 const baseCompile = Module.prototype._compile;
 const _compile = (Module.prototype._compile = function (contents, curPath) {
@@ -217,6 +253,11 @@ const _compile = (Module.prototype._compile = function (contents, curPath) {
     this.evalEndTime = undefined;
     try {
         return baseCompile.call(this, this.moduleContents, curPath);
+    } catch (e) {
+        if (e instanceof SyntaxError) {
+            dumpSyntaxErrorContents(this, e);
+        }
+        throw e;
     } finally {
         this.evalEndTime = nextTime();
     }

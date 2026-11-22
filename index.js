@@ -5,6 +5,8 @@ if (existingModule) {
 }
 module.TYPENODE_INSTALL = true;
 
+require("./fastResolve").installFastResolve();
+
 Symbol.dispose = Symbol.dispose || Symbol("dispose");
 Symbol.asyncDispose = Symbol.asyncDispose || Symbol("asyncDispose");
 
