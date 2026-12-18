@@ -16,6 +16,9 @@ const { atomicWrite } = require("./atomicIO");
 const { pathExists, noteFileCreated, noteDirectoryCreated } = require("./dirListingCache");
 const { isTransformedPackage } = require("./compileFixESM");
 
+const COMMONJS_PARAMETERS = ["exports", "require", "module", "__filename", "__dirname"];
+const SOURCE_MAP_COMMENT = /\n\/\/# sourceMappingURL=[^\n]*/g;
+
 function sha256(contents) {
     return crypto.createHash("sha256").update(contents).digest("hex");
 }
@@ -120,6 +123,7 @@ function updateContents() {
     updateContentsWithContents(this, contents);
 }
 function updateContentsWithContents(module, contents) {
+    module.compiledSyntaxError = undefined;
     let realPath = module.filename;
     realPath = realPath.replace(/\\/g, "/");
     let curPath = module.filename;
@@ -189,8 +193,6 @@ function updateContentsWithContents(module, contents) {
             }
         }
 
-        module.compileCacheInfo = { fromCache: cachedContents !== undefined, cachePath, inputHash };
-
         if (cachedContents !== undefined) {
             contents = cachedContents;
         } else {
@@ -199,7 +201,8 @@ function updateContentsWithContents(module, contents) {
                 contents = transform(contents, realPath, module);
             }
 
-            if (cachePath) {
+            module.compiledSyntaxError = findSyntaxError(contents);
+            if (cachePath && !module.compiledSyntaxError) {
                 contents += `\n /* _JS_SOURCE_HASH = "${inputHash}"; */`;
                 atomicWrite(cachePath, contents);
                 noteFileCreated(cachePath);
@@ -214,32 +217,28 @@ function updateContentsWithContents(module, contents) {
 
 const g = new Function("return this");
 
-function dumpSyntaxErrorContents(module, error) {
-    if (error.typenodeSyntaxDumpPath) return;
-    let contents = module.moduleContents;
+function findSyntaxError(contents) {
     try {
-        new vm.Script("(function () {" + contents + "\n})");
-        return;
-    } catch { }
-    try {
-        let info = module.compileCacheInfo || {};
-        let dumpPath = module.filename + "." + process.pid + "." + Date.now() + ".syntaxerror";
-        fs.writeFileSync(dumpPath, contents);
-        error.typenodeSyntaxDumpPath = dumpPath;
-        let cacheNow = "no cache path";
-        if (info.cachePath) {
-            try {
-                let stat = fs.statSync(info.cachePath);
-                let onDisk = fs.readFileSync(info.cachePath, "utf8");
-                cacheNow = `size ${stat.size}, mtime ${stat.mtime.toISOString()}, identical to failing contents ${onDisk === contents}, contains expected hash ${onDisk.includes(info.inputHash)}`;
-            } catch (e) {
-                cacheNow = `unreadable (${e.stack})`;
-            }
-        }
-        console.error(`[pid ${process.pid}] typenode: compiled output of ${module.filename} has a syntax error. Contents from cache ${info.fromCache}, expected hash ${info.inputHash}, source sha256 ${module.sourceSHA256}, length ${contents.length}, lines ${contents.split("\n").length}, time ${new Date().toISOString()}. Failing contents saved to ${dumpPath}. Cache file ${info.cachePath} now: ${cacheNow}`);
+        vm.compileFunction(contents.replace(SOURCE_MAP_COMMENT, ""), COMMONJS_PARAMETERS);
+        return undefined;
     } catch (e) {
-        console.error(`[pid ${process.pid}] typenode: failed to save syntax error contents for ${module.filename}`, e.stack);
+        return e;
     }
+}
+
+function recompileFromDisk(module, contents) {
+    let firstError = module.compiledSyntaxError;
+    let firstHash = module.sourceSHA256;
+    let diskContents;
+    try {
+        diskContents = fs.readFileSync(module.filename, "utf8");
+    } catch {
+        return;
+    }
+    if (diskContents === contents) return;
+    updateContentsWithContents(module, diskContents);
+    let result = module.compiledSyntaxError ? `still has a syntax error (${module.compiledSyntaxError.message})` : "compiled correctly";
+    console.warn(`[pid ${process.pid}] typenode: ${module.filename} compiled to a syntax error (${firstError.message}), and reading it again gave different contents, which ${result}. First read: sha256 ${firstHash}, length ${contents.length}. Second read: sha256 ${module.sourceSHA256}, length ${diskContents.length}. Time ${new Date().toISOString()}`);
 }
 
 const baseCompile = Module.prototype._compile;
@@ -247,17 +246,15 @@ const _compile = (Module.prototype._compile = function (contents, curPath) {
     this.updateContents = updateContents;
 
     updateContentsWithContents(this, contents);
+    if (this.compiledSyntaxError) {
+        recompileFromDisk(this, contents);
+    }
 
     this.evalStartTime = nextTime();
     // Reset evalEndTime, for hot reloading.
     this.evalEndTime = undefined;
     try {
         return baseCompile.call(this, this.moduleContents, curPath);
-    } catch (e) {
-        if (e instanceof SyntaxError) {
-            dumpSyntaxErrorContents(this, e);
-        }
-        throw e;
     } finally {
         this.evalEndTime = nextTime();
     }
